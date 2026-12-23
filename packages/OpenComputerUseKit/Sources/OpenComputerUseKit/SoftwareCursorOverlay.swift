@@ -44,7 +44,7 @@ public enum VisualCursorSupport {
         visualCursorEnabled(environment: ProcessInfo.processInfo.environment)
     }
 
-    /// Cursor animations are cosmetic, so an off-main caller (a tool call) does
+    /// For cosmetic animations an off-main caller (a tool call) does
     /// not wait for them. The main queue plays them in order: it does not start
     /// the next block while an animation pumps the run loop inside the current
     /// one. A backlog reaches `adaptiveCursorTempo` as a zero gap, so the cursor
@@ -264,13 +264,15 @@ enum SoftwareCursorOverlay {
     private static var tempo: Double = 1
     private static var lastInteractionEnd: CFTimeInterval?
 
+    @discardableResult
     static func moveCursor(
         to targetPoint: CGPoint,
         in targetWindow: CursorTargetWindow?,
-        anchor: CursorRestingAnchor? = nil
-    ) {
+        anchor: CursorRestingAnchor? = nil,
+        onMove: ((CGPoint) -> Void)? = nil
+    ) -> Bool {
         guard VisualCursorSupport.isEnabled, canPresentOverlay else {
-            return
+            return true
         }
 
         let generation = VisualCursorSupport.generation
@@ -281,7 +283,11 @@ enum SoftwareCursorOverlay {
 
         adoptAnchor(anchor)
         lastAnchorFrame = anchor.flatMap { CursorWindowFrameTracker.liveFrame(for: $0.windowID) } ?? anchor?.windowBounds
-        let constrainedTarget = clampTipPosition(liveTargetPoint(targetPoint, anchor: anchor))
+        let livePoint = liveTargetPoint(targetPoint, anchor: anchor)
+        // Explicit mouse input still uses the snapshot's exact endpoint.
+        // Do not draw a trip to a new window position then press at the old one.
+        if onMove != nil, distanceBetween(livePoint, targetPoint) > 0.5 { return false }
+        let constrainedTarget = clampTipPosition(livePoint)
         let isFreshStart = displayedTipPosition == nil
         let startPoint = displayedTipPosition ?? defaultInitialTipPosition()
         let now = CACurrentMediaTime()
@@ -309,8 +315,11 @@ enum SoftwareCursorOverlay {
         }
 
         if distanceBetween(startPoint, constrainedTarget) > 2 {
-            animateMove(from: startPoint, to: constrainedTarget, relativeTo: targetWindow, generation: generation)
+            if let tip = displayedTipPosition { onMove?(tip) }
+            return animateMove(from: startPoint, to: constrainedTarget, relativeTo: targetWindow,
+                               generation: generation, onMove: onMove)
         }
+        return true
     }
 
     static func pulseClick(
@@ -541,7 +550,8 @@ enum SoftwareCursorOverlay {
         dynamicsRate = paced ? 1 / max(tempo, 0.001) : 1
     }
 
-    private static func animateMove(from start: CGPoint, to end: CGPoint, relativeTo targetWindow: CursorTargetWindow?, generation: UInt64) {
+    private static func animateMove(from start: CGPoint, to end: CGPoint, relativeTo targetWindow: CursorTargetWindow?,
+                                    generation: UInt64, onMove: ((CGPoint) -> Void)?) -> Bool {
         let candidate = bestMotionCandidate(from: start, to: end, relativeTo: targetWindow)
         let path = candidate.path
         // Use the recovered official progress spring timing instead of the older
@@ -559,11 +569,11 @@ enum SoftwareCursorOverlay {
         var springState = CursorMotionSpringState()
 
         while true {
-            guard VisualCursorSupport.isCurrent(generation) else { return }
+            guard VisualCursorSupport.isCurrent(generation) else { return false }
             refreshActiveOrderingIfNeeded()
 
             if reanchorIfWindowMoved() {
-                return
+                return false
             }
 
             let elapsed = CGFloat(CACurrentMediaTime() - startTime)
@@ -584,6 +594,7 @@ enum SoftwareCursorOverlay {
                 clickProgress: 0
             )
 
+            if let tip = displayedTipPosition { onMove?(tip) }
             if normalizedElapsed >= 1 || CursorMotionProgressAnimator.isCloseEnough(progress: progress) {
                 break
             }
@@ -591,7 +602,7 @@ enum SoftwareCursorOverlay {
             pumpFrame()
         }
 
-        guard VisualCursorSupport.isCurrent(generation) else { return }
+        guard VisualCursorSupport.isCurrent(generation) else { return false }
         placeCursor(
             using: advanceVisualDynamics(
                 toward: end,
@@ -599,6 +610,8 @@ enum SoftwareCursorOverlay {
             ),
             clickProgress: 0
         )
+        if let tip = displayedTipPosition { onMove?(tip) }
+        return true
     }
 
     private static func bestMotionCandidate(from start: CGPoint, to end: CGPoint, relativeTo targetWindow: CursorTargetWindow?) -> CursorMotionCandidate {

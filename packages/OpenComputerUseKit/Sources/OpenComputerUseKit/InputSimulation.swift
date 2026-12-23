@@ -71,29 +71,41 @@ enum InputSimulation {
         Thread.sleep(forTimeInterval: 0.25)
     }
 
-    static func clickGlobally(at point: CGPoint, button: MouseButtonKind, clickCount: Int) throws {
+    static func clickGlobally(at point: CGPoint, button: MouseButtonKind, clickCount: Int,
+                              cursor: VisualCursorTarget? = nil, beforePress: () throws -> Void = {}) throws {
         guard let source = CGEventSource(stateID: .hidSystemState) else {
             throw ComputerUseError.message("Failed to create HID event source.")
         }
 
+        try CursorTravel.play(cursor, to: point) { tip in
+            try postMouseEvent(type: .mouseMoved, source: source, point: tip, button: button.cgButton, clickState: 0, paced: false)
+        }
         for _ in 0..<max(clickCount, 1) {
+            try cursor?.requireCurrent()
             try postMouseEvent(type: .mouseMoved, source: source, point: point, button: button.cgButton, clickState: clickCount)
             let release = try mouseRelease(source: source, point: point, button: button, clickState: clickCount)
             try withPressedMouseButton(press: {
+                try beforePress()
+                try cursor?.requireCurrent()
                 try postMouseEvent(type: button.downEvent, source: source, point: point, button: button.cgButton, clickState: clickCount)
             }, release: { postPreparedRelease(release) }) {}
         }
     }
 
-    static func clickTargeted(at point: CGPoint, button: MouseButtonKind, clickCount: Int, pid: pid_t) throws {
+    static func clickTargeted(at point: CGPoint, button: MouseButtonKind, clickCount: Int, pid: pid_t, cursor: VisualCursorTarget? = nil) throws {
         guard let source = CGEventSource(stateID: .combinedSessionState) else {
             throw ComputerUseError.message("Failed to create app-post event source.")
         }
 
+        try CursorTravel.play(cursor, to: point) { tip in
+            try postMouseEventToPid(type: .mouseMoved, source: source, point: tip, button: button.cgButton, clickState: 0, pid: pid, paced: false)
+        }
         for _ in 0..<max(clickCount, 1) {
+            try cursor?.requireCurrent()
             try postMouseEventToPid(type: .mouseMoved, source: source, point: point, button: button.cgButton, clickState: clickCount, pid: pid)
             let release = try mouseRelease(source: source, point: point, button: button, clickState: clickCount)
             try withPressedMouseButton(press: {
+                try cursor?.requireCurrent()
                 try postMouseEventToPid(type: button.downEvent, source: source, point: point, button: button.cgButton, clickState: clickCount, pid: pid)
             }, release: { postPreparedRelease(release, pid: pid) }) {}
         }
@@ -105,7 +117,8 @@ enum InputSimulation {
         windowBounds: CGRect,
         windowID: CGWindowID,
         clickCount: Int,
-        pid: pid_t
+        pid: pid_t,
+        cursor: VisualCursorTarget? = nil
     ) throws {
         try SkyClickDispatcher.click(
             target: SkyClickTarget(
@@ -115,7 +128,8 @@ enum InputSimulation {
                 windowID: windowID,
                 pid: pid
             ),
-            clickCount: clickCount
+            clickCount: clickCount,
+            cursor: cursor
         )
     }
 
@@ -348,7 +362,7 @@ enum InputSimulation {
         }
     }
 
-    private static func postMouseEvent(type: CGEventType, source: CGEventSource?, point: CGPoint, button: CGMouseButton, clickState: Int, delta: CGSize? = nil, eventNumber: Int64? = nil) throws {
+    private static func postMouseEvent(type: CGEventType, source: CGEventSource?, point: CGPoint, button: CGMouseButton, clickState: Int, delta: CGSize? = nil, eventNumber: Int64? = nil, paced: Bool = true) throws {
         try requireUsableComputerUseSession()
         guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
             throw ComputerUseError.message("Failed to create mouse event \(type.rawValue).")
@@ -357,7 +371,7 @@ enum InputSimulation {
         event.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
         applyDragMotionFields(to: event, delta: delta, eventNumber: eventNumber)
         event.post(tap: .cghidEventTap)
-        Thread.sleep(forTimeInterval: 0.03)
+        if paced { Thread.sleep(forTimeInterval: 0.03) }
     }
 
     /// A synthetic macOS drag registers only when each dragged event carries the
@@ -402,7 +416,7 @@ enum InputSimulation {
         return min(max(Int((distance / 4).rounded(.up)), 10), 60)
     }
 
-    private static func postMouseEventToPid(type: CGEventType, source: CGEventSource, point: CGPoint, button: CGMouseButton, clickState: Int, pid: pid_t) throws {
+    private static func postMouseEventToPid(type: CGEventType, source: CGEventSource, point: CGPoint, button: CGMouseButton, clickState: Int, pid: pid_t, paced: Bool = true) throws {
         try requireUsableComputerUseSession()
         guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
             throw ComputerUseError.message("Failed to create mouse event \(type.rawValue).")
@@ -410,7 +424,7 @@ enum InputSimulation {
 
         event.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
         event.postToPid(pid)
-        Thread.sleep(forTimeInterval: 0.03)
+        if paced { Thread.sleep(forTimeInterval: 0.03) }
     }
 
     private static func raiseAppWindowViaAccessibility(pid: pid_t) -> Bool {

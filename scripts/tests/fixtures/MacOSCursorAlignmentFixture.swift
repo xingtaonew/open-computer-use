@@ -90,6 +90,7 @@ final class CursorAlignmentFixture {
     private var pending: (id: Int, point: CGPoint)?
     private var result: Result
     private var lastTip: CGPoint?
+    private var travelSamples: [CGPoint]?
     private var initialPointer: CGPoint?
 
     private init(mode: Trial, round: Int, bounds: CGRect) {
@@ -163,6 +164,7 @@ final class CursorAlignmentFixture {
         result.maxPanelErrorPt = max(result.maxPanelErrorPt, distance(placed, tip))
         result.frames += 1
         lastTip = tip
+        travelSamples?.append(tip)
         if NSEvent.mouseLocation != initialPointer { result.pointerSamplesAwayFromStart += 1 }
         guard mode != .animation else { return }
         let id = result.frames + result.endpointMoves
@@ -223,6 +225,60 @@ final class CursorAlignmentFixture {
         return result
     }
 
+    // Exercise the shipping worker separately from the simulated receiver.
+    private func checkTravel(_ targets: [CGPoint]) throws {
+        enum Failure: Error { case rejected }
+        let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        var seen = [CGPoint]()
+        let travel = CursorTravel { point in
+            seen.append(point)
+            if seen.count == 1 {
+                started.signal()
+                precondition(resume.wait(timeout: .now() + 2) == .success)
+            }
+        }
+        travel.submit(targets[0])
+        precondition(started.wait(timeout: .now() + 2) == .success)
+        for point in targets.dropFirst() { travel.submit(point) }
+        resume.signal()
+        try travel.finish()
+        precondition(seen == [targets[0], targets.last!])
+
+        let rejected = CursorTravel { _ in throw Failure.rejected }
+        rejected.submit(.zero)
+        do { try rejected.finish(); fatalError("lost post error") } catch Failure.rejected {}
+        let cancelled = CursorTravel { _ in fatalError("posted after reset") }
+        SoftwareCursorOverlay.reset()
+        cancelled.submit(.zero)
+        do { try cancelled.finish(); fatalError("ignored reset") } catch ComputerUseError.stateUnavailable {}
+        try CursorTravel.play(nil, to: .zero) { _ in fatalError("unexpected move") }
+
+        Self.active = self
+        defer { Self.active = nil; SoftwareCursorOverlay.reset() }
+        var counts = [Int]()
+        for target in targets {
+            travelSamples = []
+            var sent = [CGPoint]()
+            let endpoint = CGPoint(x: target.x - 2000, y: 1000 - target.y)
+            try CursorTravel.play(VisualCursorTarget(point: target, window: nil), to: endpoint) { point in
+                sent.append(point)
+                Thread.sleep(forTimeInterval: 0.002)
+            }
+            // A coalesced stream must be an ordered subset of the rendered tips.
+            var samples = travelSamples!.makeIterator()
+            for point in sent {
+                let tip = CGPoint(x: point.x + 2000, y: 1000 - point.y)
+                while true {
+                    guard let sample = samples.next() else { fatalError("unmatched input position") }
+                    if distance(sample, tip) < 0.0001 { break }
+                }
+            }
+            counts.append(sent.count)
+        }
+        precondition(counts.reduce(0, +) > 1)
+        print("CursorTravel passed. Posted moves per target: \(counts)")
+    }
+
     static func main() throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         guard let frame = NSScreen.main?.visibleFrame else { fatalError("macOS display required") }
@@ -231,6 +287,10 @@ final class CursorAlignmentFixture {
         let targets = [(0.1, 0.5), (0.78, 0.84), (0.82, 0.72), (0.26, 0.2),
                        (0.52, 0.54), (0.56, 0.54), (0.9, 0.12)].map { x, y in
             CGPoint(x: bounds.minX + x * bounds.width, y: bounds.minY + y * bounds.height)
+        }
+        if CommandLine.arguments.contains("--travel") {
+            try CursorAlignmentFixture(mode: .animation, round: 0, bounds: frame).checkTravel(targets)
+            return
         }
         _ = CursorAlignmentFixture(mode: .parallel, round: 0, bounds: frame).run([targets[0]])
         var rows: [Result] = []

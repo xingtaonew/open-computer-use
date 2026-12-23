@@ -3,16 +3,6 @@ import ApplicationServices
 import Foundation
 import ImageIO
 
-struct VisualCursorTarget: Equatable {
-    let point: CGPoint
-    let window: CursorTargetWindow?
-    /// The same point expressed relative to the window frame the snapshot
-    /// reported. The overlay keeps it so a window that moves before or during
-    /// the action can be re-derived instead of drawing on the display the
-    /// window just left.
-    var anchor: CursorRestingAnchor? = nil
-}
-
 public enum ClickMethod: String, CaseIterable, Sendable {
     case auto
     case accessibility
@@ -712,6 +702,7 @@ public final class ComputerUseService {
     private struct TargetedElement {
         let record: ElementRecord
         let context: TargetedAX.WindowContext
+        let windowBound: Bool
         let criteria: TargetedAX.Criteria
     }
     private let targetedElements = TargetedElementRegistry<TargetedElement>()
@@ -785,7 +776,8 @@ public final class ComputerUseService {
             clickCount: clickCount
         )
 
-        let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex)
+        let directMouse = clickMethod != .auto && clickMethod != .accessibility
+        let snapshot = try snapshotForAction(app: query, elementIndex: elementIndex, directMouse: directMouse)
         let button = MouseButtonKind(rawValue: mouseButton.lowercased()) ?? .left
         // 上一次 click 若在附说明前抛错，说明不能带到这一次。
         pendingClickDeliveryNote = nil
@@ -836,7 +828,7 @@ public final class ComputerUseService {
                 anchor: makeCursorWindowAnchor(snapshot: snapshot, windowLocalPoint: windowPoint)
             )
 
-            moveVisualCursor(to: cursorTarget)
+            if !directMouse { moveVisualCursor(to: cursorTarget) }
 
             do {
                 switch clickMethod {
@@ -873,6 +865,7 @@ public final class ComputerUseService {
                 case .appPost, .skyClick, .global:
                     try performExplicitMouseClick(
                         method: clickMethod,
+                        cursor: cursorTarget,
                         at: targetPoint,
                         windowPoint: windowPoint,
                         button: button,
@@ -898,7 +891,7 @@ public final class ComputerUseService {
                 anchor: makeCursorWindowAnchor(snapshot: snapshot, windowLocalPoint: point)
             )
 
-            moveVisualCursor(to: cursorTarget)
+            if !directMouse { moveVisualCursor(to: cursorTarget) }
 
             do {
                 switch clickMethod {
@@ -934,6 +927,7 @@ public final class ComputerUseService {
                 case .appPost, .skyClick, .global:
                     try performExplicitMouseClick(
                         method: clickMethod,
+                        cursor: cursorTarget,
                         at: targetPoint,
                         windowPoint: point,
                         button: button,
@@ -1383,7 +1377,7 @@ public final class ComputerUseService {
                                           limit: min(100, max(1, limit)), maxNodes: min(5000, max(1, maxNodes)))
         let result = try SnapshotBuilder.targetedSearch(criteria, in: context)
         try requireUsableComputerUseSession()
-        let matches = result.records.map { registerTargetedElement(record: $0, context: context, criteria: criteria) }
+        let matches = result.records.map { registerTargetedElement(record: $0, context: context, windowBound: windowID != nil, criteria: criteria) }
         return ["matches": matches, "truncated": result.truncated,
                 "stop_reason": result.stopReason ?? "complete", "visited_nodes": result.visitedNodes,
                 "window_id": context.windowID.map { Int($0) } ?? 0,
@@ -1413,14 +1407,16 @@ public final class ComputerUseService {
     /// The snapshot an element action runs against. A queried index resolves to
     /// that control's own window context with no snapshot; any other index uses
     /// the normal current snapshot.
-    private func snapshotForAction(app query: String, elementIndex: String?) throws -> AppSnapshot {
+    private func snapshotForAction(app query: String, elementIndex: String?, directMouse: Bool = false) throws -> AppSnapshot {
         if let elementIndex, let index = Int(elementIndex), index > TargetedElementRegistry<TargetedElement>.indexBase {
             try requireUsableComputerUseSession()
             let app = try AppDiscovery.resolveRunning(query)
             let target = try targetedElements.resolve(index, app: TargetedAppIdentity(app: app))
             do {
                 let (context, record) = try SnapshotBuilder.currentGeometry(of: target.record, in: target.context, criteria: target.criteria)
-                return liteSnapshot(context: context, elements: [index: record])
+                var snapshot = liteSnapshot(context: context, elements: [index: record])
+                if directMouse { snapshot.windowBound = target.windowBound }
+                return snapshot
             } catch {
                 targetedElements.remove(index)
                 throw error
@@ -1430,13 +1426,14 @@ public final class ComputerUseService {
     }
 
     private func registerTargetedElement(record source: ElementRecord, context: TargetedAX.WindowContext,
+                                         windowBound: Bool,
                                          criteria: TargetedAX.Criteria) -> [String: Any] {
         var record: ElementRecord!
         _ = targetedElements.insert(app: TargetedAppIdentity(app: context.app)) { index in
             record = ElementRecord(index: index, identifier: source.identifier, element: source.element,
                                    localFrame: source.localFrame, role: source.role, title: source.title, value: source.value,
                                    rawActions: source.rawActions, prettyActions: source.prettyActions, isSyntheticText: source.isSyntheticText)
-            return TargetedElement(record: record, context: context, criteria: criteria)
+            return TargetedElement(record: record, context: context, windowBound: windowBound, criteria: criteria)
         }
         return compactRecordDictionary(record)
     }
@@ -2633,6 +2630,7 @@ public final class ComputerUseService {
         }
 
         VisualCursorSupport.performOnMain {
+            guard VisualCursorSupport.isCurrent(target.generation) else { return }
             SoftwareCursorOverlay.settle(at: target.point, in: target.window, anchor: target.anchor)
         }
     }
@@ -2643,6 +2641,7 @@ public final class ComputerUseService {
         }
 
         VisualCursorSupport.performOnMain {
+            guard VisualCursorSupport.isCurrent(target.generation) else { return }
             SoftwareCursorOverlay.pulseClick(
                 at: target.point,
                 clickCount: clickCount,
@@ -2787,6 +2786,7 @@ public final class ComputerUseService {
 
     private func performExplicitMouseClick(
         method: ClickMethod,
+        cursor: VisualCursorTarget,
         at point: CGPoint,
         windowPoint: CGPoint,
         button: MouseButtonKind,
@@ -2797,6 +2797,13 @@ public final class ComputerUseService {
         if snapshot.windowBound, method != .skyClick {
             throw ComputerUseError.stateUnavailable("Use click_method 'sky_click' for a mouse event addressed to a specific window.")
         }
+        if let window = snapshot.windowElement {
+            var value: CFTypeRef?
+            if AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &value) == .success,
+               (value as? Bool) == true {
+                throw ComputerUseError.stateUnavailable("Target window is minimized. No pointer click was sent.")
+            }
+        }
         let eventPoint = inputEventPoint(fromScreenStatePoint: point)
 
         switch method {
@@ -2806,7 +2813,8 @@ public final class ComputerUseService {
                 at: eventPoint,
                 button: button,
                 clickCount: clickCount,
-                pid: snapshot.app.pid
+                pid: snapshot.app.pid,
+                cursor: cursor
             )
         case .skyClick:
             guard let windowBounds = snapshot.windowBounds, let windowID = snapshot.targetWindowID else {
@@ -2821,7 +2829,8 @@ public final class ComputerUseService {
                 windowBounds: windowBounds,
                 windowID: windowID,
                 clickCount: clickCount,
-                pid: snapshot.app.pid
+                pid: snapshot.app.pid,
+                cursor: cursor
             )
         case .global:
             guard globalPointerFallbacksEnabled(environment: ProcessInfo.processInfo.environment) else {
@@ -2831,7 +2840,14 @@ public final class ComputerUseService {
             }
             debugClickDecision("requested=global executed=global_hid target=\(targetDescription)")
             InputSimulation.prepareAppForGlobalPointerInput(snapshot.app)
-            try InputSimulation.clickGlobally(at: eventPoint, button: button, clickCount: clickCount)
+            try InputSimulation.clickGlobally(at: eventPoint, button: button, clickCount: clickCount, cursor: cursor) {
+                // The window could have disappeared during the glide.
+                guard let id = snapshot.targetWindowID else { return }
+                let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
+                guard skyClickWindowMatchesTarget(windowInfo: windows, windowID: id, pid: snapshot.app.pid) else {
+                    throw ComputerUseError.stateUnavailable("The target window is no longer on screen. Refresh app state.")
+                }
+            }
         case .auto, .accessibility:
             throw ComputerUseError.message(
                 "click_method '\(method.rawValue)' is not a direct mouse event method"

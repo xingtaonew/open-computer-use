@@ -109,6 +109,7 @@ enum SkyClickDispatcher {
     static func click(
         target: SkyClickTarget,
         clickCount: Int,
+        cursor: VisualCursorTarget? = nil,
         spi: SkyLightSPI = .shared
     ) throws {
         try requireUsableComputerUseSession()
@@ -136,6 +137,49 @@ enum SkyClickDispatcher {
         // WindowServer does not publish field 58's accepted width.
         let clickGroupID = Int64(DispatchTime.now().uptimeNanoseconds % 1_000_000_000)
 
+        func post(_ step: SkyClickEventStep, screenPoint: CGPoint, windowPoint: CGPoint) throws {
+            try requireUsableComputerUseSession()
+            guard let event = CGEvent(
+                mouseEventSource: source,
+                mouseType: step.kind.cgEventType,
+                mouseCursorPosition: screenPoint,
+                mouseButton: .left
+            ) else {
+                throw ComputerUseError.message(
+                    "Failed to create sky_click mouse event \(step.kind.cgEventType.rawValue)."
+                )
+            }
+
+            try stamp(
+                event,
+                target: target,
+                windowPoint: windowPoint,
+                clickState: step.clickState,
+                phase: step.phase,
+                clickGroupID: clickGroupID,
+                spi: spi
+            )
+
+            // The current Cua Driver Chromium recipe deliberately posts through
+            // both channels: SkyLight reaches Chromium/Catalyst while the public
+            // path preserves AppKit compatibility. This is one dispatch policy,
+            // not a retry after an observed failure.
+            try spi.postToPid(event, pid: target.pid)
+            event.postToPid(target.pid)
+        }
+
+        // Reuse the target move's window fields, without repeating the primer,
+        // click delays or focus changes for every sample.
+        try CursorTravel.play(cursor, to: target.screenPoint) { tip in
+            let local = CGPoint(x: target.windowPoint.x + (tip.x - target.screenPoint.x),
+                                y: target.windowPoint.y + (tip.y - target.screenPoint.y))
+            try post(recipe[0], screenPoint: tip, windowPoint: local)
+        }
+        if cursor != nil {
+            try requireUsableComputerUseSession()
+            try validate(target: target)
+        }
+
         let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let focusContext: SkyLightSyntheticFocusContext?
         if frontmostPID == target.pid {
@@ -149,37 +193,10 @@ enum SkyClickDispatcher {
 
         do {
             for step in recipe {
-                try requireUsableComputerUseSession()
+                if step.kind != .up { try cursor?.requireCurrent() }
                 let screenPoint = step.pointKind == .target ? target.screenPoint : primerScreenPoint
                 let windowPoint = step.pointKind == .target ? target.windowPoint : primerWindowPoint
-                guard let event = CGEvent(
-                    mouseEventSource: source,
-                    mouseType: step.kind.cgEventType,
-                    mouseCursorPosition: screenPoint,
-                    mouseButton: .left
-                ) else {
-                    throw ComputerUseError.message(
-                        "Failed to create sky_click mouse event \(step.kind.cgEventType.rawValue)."
-                    )
-                }
-
-                try stamp(
-                    event,
-                    target: target,
-                    windowPoint: windowPoint,
-                    clickState: step.clickState,
-                    phase: step.phase,
-                    clickGroupID: clickGroupID,
-                    spi: spi
-                )
-
-                // The current Cua Driver Chromium recipe deliberately posts through
-                // both channels: SkyLight reaches Chromium/Catalyst while the public
-                // path preserves AppKit compatibility. This is one dispatch policy,
-                // not a retry after an observed failure.
-                try spi.postToPid(event, pid: target.pid)
-                event.postToPid(target.pid)
-
+                try post(step, screenPoint: screenPoint, windowPoint: windowPoint)
                 let delay = step.delayAfter * InputTiming.skyClickDelayScale
                 if delay > 0 {
                     Thread.sleep(forTimeInterval: delay)
