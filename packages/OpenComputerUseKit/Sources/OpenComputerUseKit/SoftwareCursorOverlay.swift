@@ -485,6 +485,10 @@ enum SoftwareCursorOverlay {
             return
         }
 
+#if OCU_CURSOR_ALIGNMENT_TEST
+        // The standalone fixture draws into a bitmap. Never order a panel on the desktop.
+        precondition(targetWindow == nil && !panel.isVisible)
+#else
         let effectiveTargetWindow = targetWindow.flatMap { targetWindow in
             isWindowPresent(targetWindow.windowID) ? targetWindow : nil
         }
@@ -507,6 +511,7 @@ enum SoftwareCursorOverlay {
             }
             activeTargetWindow = effectiveTargetWindow
         }
+#endif
     }
 
     /// Lowest tempo a burst of back-to-back actions can reach (see
@@ -958,6 +963,9 @@ enum SoftwareCursorOverlay {
         cursorView.clickProgress = clickProgress
         cursorView.needsDisplay = true
         displayedTipPosition = renderState.tipPosition
+#if OCU_CURSOR_ALIGNMENT_TEST
+        CursorAlignmentFixture.active?.sample(view: cursorView, tip: renderState.tipPosition)
+#endif
         writeObservationSnapshot(
             tipPosition: renderState.tipPosition,
             rotation: renderState.rotation
