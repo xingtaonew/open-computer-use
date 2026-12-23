@@ -6,6 +6,7 @@
 - 单元测试：`swift test`
 - JS REPL 与 CLI：`node --test scripts/node-repl/*.test.mjs`
 - 端到端 smoke：`./scripts/run-tool-smoke-tests.sh`
+- macOS 软件光标时序对照可运行 `bash scripts/tests/macos-cursor-alignment.sh`，需要桌面会话和 Swift 编译器。它使用隐藏窗口、离屏绘制和本进程视图回调，输出五轮七点测试的 JSON。详见[测试边界和指标](references/cursor-alignment.md)。
 - macOS SkyLight 实机回归：`OPEN_COMPUTER_USE_RUN_SKY_CLICK_LIVE_TEST=1 swift test --filter SkyClickLiveTests`
 - macOS SkyLight 后台键盘实机回归：`OPEN_COMPUTER_USE_RUN_SKY_KEY_LIVE_TEST=1 swift test --filter SkyKeyboardLiveTests`
 - macOS 被遮挡窗口 keep-alive 实机回归：`OPEN_COMPUTER_USE_RUN_OCCLUSION_LIVE_TEST=1 swift test --filter OcclusionKeepAliveLiveTests`
